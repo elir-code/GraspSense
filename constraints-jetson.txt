@@ -1,0 +1,21 @@
+# pip constraints for the Jetson. Always install with:  pip install -c constraints-jetson.txt ...
+#
+# numpy: keep the system 1.26.4 (JetPack's OpenCV and TensorRT bindings are
+# built against it). pip will pick package versions compatible with it, or
+# fail loudly, instead of upgrading numpy.
+numpy==1.26.4
+
+# pip OpenCV wheels have no GStreamer/CUDA and would shadow the system cv2.
+# These versions don't exist on purpose: if any package tries to pull one
+# in, pip errors out instead of silently installing it.
+opencv-python==0.0.0
+opencv-python-headless==0.0.0
+opencv-contrib-python==0.0.0
+opencv-contrib-python-headless==0.0.0
+
+# ultralytics: pinned to the version this repo was tested with. Without the
+# pin, an accidental install *with* deps makes pip quietly backtrack to an
+# ancient ultralytics that doesn't need OpenCV; with it, pip fails loudly.
+# Install it with --no-deps (see README).
+ultralytics==8.4.123
+ultralytics-thop==2.2.5

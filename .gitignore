@@ -1,0 +1,19 @@
+# Python environment (no trailing slash: also matches a .venv symlink)
+.venv
+venv/
+__pycache__/
+*.pyc
+
+# Session logs: one folder per run, can be large
+logs/
+
+# Model weights: yolo26n.pt downloads on first run; .engine files are
+# device-specific and must be built on the Jetson itself
+*.pt
+*.engine
+*.onnx
+
+# Editor / OS files
+.idea/
+.vscode/
+.DS_Store
