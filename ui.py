@@ -7,7 +7,8 @@ Overlay: draws the live view.
     the onset threshold (red) and release threshold (orange), plus a 3 s
     trace of the same signal underneath
   - top banner: state, predicted grasp + how far it's closed / object, fps
-    and inference time, or a progress bar while calibrating
+    and inference time, or a progress bar while calibrating (relax, then
+    SQUEEZE HARD when a squeeze calibration is on)
   - grip table under the banner: every grip type with its live vision score
     (0..1), the object behind it, and HOLDING xx% / "best now"
   - with aim weighting on: a dashed "grasp height" line across the image
@@ -64,7 +65,13 @@ class Overlay:
 
         # --- banner ----------------------------------------------------
         cv2.rectangle(img, (0, 0), (img.shape[1], 44), (0, 0, 0), -1)
-        if not onset.calibrated:
+        if not onset.calibrated and onset.phase == "squeeze":
+            remaining = (1 - onset.squeeze_progress) * onset.cfg["mvc_s"]
+            cv2.putText(img, f"SQUEEZE HARD and hold, then relax  {remaining:4.1f}s",
+                        (10, 30), FONT, 0.8, RED, 2)
+            w = int(onset.squeeze_progress * (img.shape[1] - 20))
+            cv2.rectangle(img, (10, 36), (10 + w, 41), RED, -1)
+        elif not onset.calibrated:
             remaining = (1 - onset.calib_progress) * onset.cfg["calib_s"]
             cv2.putText(img, f"CALIBRATING - relax your arm  {remaining:4.1f}s",
                         (10, 30), FONT, 0.8, ORANGE, 2)
@@ -146,8 +153,14 @@ class Overlay:
                 cv2.putText(p, f"{label} {thr:4.0f}", (95, y + dy), FONT, 0.5, col, 1)
             cv2.putText(p, f"mean {onset.mean:4.0f}", (95, top + 40), FONT, 0.45, (180, 180, 180), 1)
             cv2.putText(p, f"sd   {onset.sd:4.1f}", (95, top + 60), FONT, 0.45, (180, 180, 180), 1)
-            cv2.putText(p, "ACTIVE" if onset.active else "rest", (95, top - 12),
-                        FONT, 0.6, fill_col, 2)
+            # squeeze calibration result: level used, or why it wasn't
+            mvc_text = {"ok": (f"mvc  {onset.mvc or 0:4.0f}", (180, 180, 180)),
+                        "saturated": ("mvc 1023: lower gain", ORANGE),
+                        "weak": ("no squeeze: c redo", ORANGE)}.get(onset.mvc_status)
+            if mvc_text:
+                cv2.putText(p, mvc_text[0], (95, top + 80), FONT, 0.45, mvc_text[1], 1)
+            label = "ACTIVE" if onset.active else ("relax..." if onset.wait_relax else "rest")
+            cv2.putText(p, label, (95, top - 12), FONT, 0.6, fill_col, 2)
 
         # 3 s trace, auto-scaled so small rest signals are still visible
         t_top, t_bot = bottom + 25, h - 30

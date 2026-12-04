@@ -59,6 +59,13 @@ CONFIG = {
         "off_hold_s": 0.050,   # MA must stay below release threshold this long
         "refractory_s": 1.0,   # after a release, no new onset for this long
         "min_sd": 2.0,         # floor for SD so a very quiet calibration can't make thresholds ~= mean
+        # Squeeze calibration right after the rest one: squeeze as hard as you
+        # can for mvc_s seconds. main.py uses it with --emg real only (sim and
+        # replay skip it unless --mvc-s is given). See emg/onset.py.
+        "mvc_s": 5.0,
+        "mvc_min_above_rest": 50,  # a squeeze must reach this many counts above rest to count
+        "mvc_on_frac": 0.10,   # onset threshold  >= rest + 10 % of (squeeze - rest)
+        "mvc_off_frac": 0.05,  # release threshold >= rest +  5 % of (squeeze - rest)
     },
 
     # ------------------------------------------------------------------
@@ -115,8 +122,12 @@ CONFIG = {
         # rest mean + full_close_above_rest ADC counts, linear in between,
         # then scaled onto [min_closure, 1] so a light contraction still
         # visibly shapes the hand. 500 above a sim rest of 100 = 600, the
-        # level SimEMG's SPACE key jumps to. Retune once the MyoWare is in.
+        # level SimEMG's SPACE key jumps to. Used when there was no squeeze
+        # calibration (sim / replay, or a squeeze too weak to count).
         "full_close_above_rest": 500,
+        # With a squeeze calibration: fully closed at this fraction of your
+        # squeeze (0.7 = a firm squeeze, not your hardest, closes the hand).
+        "mvc_full_close": 0.7,
         "min_closure": 0.2,
         # PCA9685 servo driver
         "i2c_bus": 7,           # Orin Nano 40-pin header pins 3/5
@@ -127,6 +138,15 @@ CONFIG = {
         # per finger. Swap the two numbers for a finger whose servo is mirrored.
         "open_us":   [1000, 1000, 1000, 1000, 1000],
         "closed_us": [2000, 2000, 2000, 2000, 2000],
+    },
+
+    # ------------------------------------------------------------------
+    # Live output stream (stream.py), only when main.py runs with --stream
+    # ------------------------------------------------------------------
+    "stream": {
+        "host": "0.0.0.0",   # all network interfaces, so another computer can read it
+        "port": 8765,        # --stream PORT overrides this
+        "queue_len": 30,     # messages kept per reader (~1 s); a slower reader loses the oldest
     },
 
     # ------------------------------------------------------------------

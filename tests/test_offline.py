@@ -1,7 +1,7 @@
 """
 Offline checks for the logic that has no hardware or GUI: onset detector,
 fusion state machine (class-only and aim-weighted), closure, session log,
-SimHand drawing.
+SimHand drawing, live output stream.
 
     python -m tests.test_offline
 
@@ -38,6 +38,7 @@ def feed(det, t0, seconds, level, rng, sd=8.0):
 def test_onset():
     rng = np.random.default_rng(0)
     cfg = copy.deepcopy(CONFIG["onset"])
+    cfg["mvc_s"] = 0.0                 # rest calibration only, as with sim / replay EMG
     det = OnsetDetector(cfg)
 
     t, ev = feed(det, 0.0, cfg["calib_s"] + 0.01, 100, rng)
@@ -209,6 +210,53 @@ def test_aim():
     print("aim ok")
 
 
+def test_squeeze():
+    """Squeeze (MVC) calibration as used with --emg real: a quiet MyoWare-like signal."""
+    from hand.base import closure_from_emg
+    rng = np.random.default_rng(1)
+    cfg = copy.deepcopy(CONFIG["onset"])
+    hcfg = CONFIG["hand"]
+
+    det = OnsetDetector(cfg)
+    t, ev = feed(det, 0.0, cfg["calib_s"] + 0.01, 30, rng, sd=3.0)
+    assert [e[1] for e in ev] == ["squeeze"] and det.phase == "squeeze", ev
+    t, ev = feed(det, t, cfg["mvc_s"], 530, rng, sd=3.0)
+    assert [e[1] for e in ev] == ["calibrated"] and det.mvc_status == "ok", ev
+    assert abs(det.mvc - 530) < 10, det.mvc
+    rng_ = det.mvc - det.mean
+    # thresholds raised to 10 % / 5 % of the squeeze range (the SD rule would give ~+9 / ~+5)
+    assert abs(det.on_thr - (det.mean + 0.10 * rng_)) < 1e-6, det.on_thr
+    assert abs(det.off_thr - (det.mean + 0.05 * rng_)) < 1e-6, det.off_thr
+    # still squeezing as calibration ends, then relaxing: no grasp from that
+    t, ev = feed(det, t, 0.5, 530, rng, sd=3.0)
+    t, ev2 = feed(det, t, 1.5, 30, rng, sd=3.0)
+    assert ev == [] and ev2 == [], (ev, ev2)
+    # tone well below 10 % of the squeeze: still nothing
+    t, ev = feed(det, t, 1.0, 60, rng, sd=3.0)
+    assert ev == [], ev
+    # a real contraction, then relax
+    t, ev = feed(det, t, 0.5, 300, rng, sd=3.0)
+    t, ev2 = feed(det, t, 0.5, 30, rng, sd=3.0)
+    assert [e[1] for e in ev] == ["onset"] and [e[1] for e in ev2] == ["release"], (ev, ev2)
+    # closure scales to the squeeze: fully closed at 70 % of it
+    det.ma = det.mean + hcfg["mvc_full_close"] * rng_
+    assert abs(closure_from_emg(det, hcfg) - 1.0) < 1e-9
+
+    # too weak a squeeze is ignored: SD thresholds, config closure scaling
+    det = OnsetDetector(cfg)
+    t, _ = feed(det, 0.0, cfg["calib_s"] + 0.01, 30, rng, sd=3.0)
+    t, ev = feed(det, t, cfg["mvc_s"], 60, rng, sd=3.0)
+    assert det.mvc is None and det.mvc_status == "weak", ev
+    assert abs(det.on_thr - (det.mean + cfg["k_on"] * det.sd)) < 1e-6
+
+    # pinned at full scale: used, but flagged (gain screw too high)
+    det = OnsetDetector(cfg)
+    t, _ = feed(det, 0.0, cfg["calib_s"] + 0.01, 30, rng, sd=3.0)
+    t, _ = feed(det, t, cfg["mvc_s"], 1023, rng, sd=0.0)
+    assert det.mvc_status == "saturated" and det.mvc is not None
+    print("squeeze ok")
+
+
 def test_closure():
     from types import SimpleNamespace
     from hand.base import HandOutput, closure_from_emg
@@ -230,6 +278,15 @@ def test_closure():
 
     h = Recorder(CONFIG["poses"])
     assert h.set("power", 0.4) and h.sent == [24, 34, 34, 34, 34], h.sent   # 40% of 60/85
+    assert h.pulses is None                   # no hand config: no pulses
+
+    # servo pulses: 0..90 deg -> open_us..closed_us, clamped, per finger
+    from hand.base import servo_pulses_us
+    pc = dict(hcfg, open_us=[1000, 1000, 2000, 1000, 1000], closed_us=[2000, 2000, 1000, 2000, 2000])
+    assert servo_pulses_us([0, 45, 45, 90, 120], pc) == [1000, 1500, 1500, 2000, 2000]
+    hp = Recorder(CONFIG["poses"], pc)
+    hp.set("power", 1.0)
+    assert hp.pulses == servo_pulses_us(CONFIG["poses"]["power"], pc), hp.pulses
     assert not h.set("power", 0.404)          # < 1 degree change: nothing sent
     assert h.set("power", 1.0) and h.sent == CONFIG["poses"]["power"]
     assert h.set("open", 0.0) and h.sent == [0, 0, 0, 0, 0]
@@ -241,6 +298,8 @@ def test_log_and_simhand():
     for name, angles in CONFIG["poses"].items():
         img = SimHand.render(angles, name, 0.6)
         assert img.shape == (420, 360, 3)
+        img = SimHand.render(angles, name, 0.6, [1500] * 5)
+        assert img.shape == (420, 360, 3)
 
     with tempfile.TemporaryDirectory() as d:
         log = SessionLog(d, CONFIG, ["test"])
@@ -248,20 +307,73 @@ def test_log_and_simhand():
         log.frame(1.0, [])
         log.frame(1.033, [Detection("bottle", 0.9, (1, 2, 3, 4))])
         log.event(1.05, "onset", {"ma": 300})
-        log.hand(1.06, "power", 0.5, [30, 42, 42, 42, 42])
+        log.hand(1.06, "power", 0.5, [30, 42, 42, 42, 42], [1333, 1467, 1467, 1467, 1467])
+        log.hand(1.07, "open", 0.0, [0, 0, 0, 0, 0])
         log.close()
         hand_rows = list(csv.reader(open(os.path.join(log.dir, "hand.csv"))))
-        assert hand_rows[1] == ["1.060000", "power", "0.500", "30", "42", "42", "42", "42"], hand_rows
+        assert hand_rows[0][-1] == "pinky_us", hand_rows[0]
+        assert hand_rows[1] == ["1.060000", "power", "0.500", "30", "42", "42", "42", "42",
+                                "1333", "1467", "1467", "1467", "1467"], hand_rows
+        assert hand_rows[2][-5:] == [""] * 5, hand_rows
         rows = list(csv.reader(open(os.path.join(log.dir, "frames.csv"))))
         assert rows[1][1] == "" and rows[2][1:] == ["bottle", "0.900", "1", "2", "3", "4"], rows
         assert len(list(csv.reader(open(os.path.join(log.dir, "emg.csv"))))) == 3
     print("log + simhand ok")
 
 
+def test_stream():
+    import http.client
+    import json
+    import queue
+    from types import SimpleNamespace
+    from stream import OutputStream, _put_latest, frame_message
+
+    # message built from real objects is plain JSON
+    fsm = GraspFSM(CONFIG["fusion"], CONFIG["grasp_map"])
+    dets = [Detection("bottle", 0.9, (10, 200, 110, 280))]
+    fsm.add_detections(1.0, dets, 480)
+    scores, _, _ = fsm.scores(1.0)
+    onset = OnsetDetector(CONFIG["onset"])             # not calibrated yet: thresholds null
+    hand = SimpleNamespace(grasp="power", closure=0.5, angles=[30, 42, 42, 42, 42],
+                           pulses=[1333, 1467, 1467, 1467, 1467])
+    msg = frame_message(1.0, fsm, onset, hand, scores, dets, (480, 640, 3), 123,
+                        [(0.99, "onset", {"ma": 300.0})])
+    assert msg["angles"] == {"thumb": 30, "index": 42, "middle": 42, "ring": 42, "pinky": 42}
+    assert msg["vision"]["best"] == "power" and msg["frame"] == [640, 480]
+    assert msg["emg"]["on_thr"] is None and msg["emg"]["value"] == 123
+    assert msg["pulses_us"]["thumb"] == 1333 and msg["emg"]["phase"] == "rest"
+    assert json.loads(json.dumps(msg)) == msg
+
+    # a slow reader loses its oldest messages, never blocks the sender
+    q = queue.Queue(maxsize=2)
+    for i in range(3):
+        _put_latest(q, i)
+    assert [q.get_nowait(), q.get_nowait()] == [1, 2]
+
+    # end to end over HTTP on a free local port
+    s = OutputStream(dict(CONFIG["stream"], host="127.0.0.1"), port=0)
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", s.port, timeout=5)
+        conn.request("GET", "/")
+        resp = conn.getresponse()
+        assert resp.status == 200 and resp.getheader("Content-Type") == "text/event-stream"
+        assert s.n_readers == 1
+        s.send(msg)
+        line = resp.fp.readline()
+        assert line.startswith(b"data: ") and resp.fp.readline() == b"\n", line
+        assert json.loads(line[6:]) == msg
+        conn.close()
+    finally:
+        s.close()
+    print("stream ok")
+
+
 if __name__ == "__main__":
     test_onset()
+    test_squeeze()
     test_fusion()
     test_aim()
     test_closure()
     test_log_and_simhand()
+    test_stream()
     print("ALL OK")

@@ -10,9 +10,13 @@ SessionLog: one folder per run, logs/YYYYmmdd-HHMMSS/, containing
                                                calibrated, onset, release,
                                                predict, state, wait_timeout,
                                                recalibrate, stop
-  hand.csv    t, grasp, closure, thumb, index, middle, ring, pinky
+  hand.csv    t, grasp, closure, thumb, index, middle, ring, pinky,
+              thumb_us, index_us, middle_us, ring_us, pinky_us
                                                every time the hand moves
-                                               (angles in degrees of flexion)
+                                               (angles in degrees of flexion,
+                                               then the servo pulse widths the
+                                               PCA9685 sends, or would send
+                                               with the simulated hand)
   session.json  command line, config snapshot, and the wall-clock time that
                 matches t_monotonic_start (to convert t to real time later)
 
@@ -47,7 +51,9 @@ class SessionLog:
         self._frames = self._open("frames.csv", ["t", "cls", "conf", "x1", "y1", "x2", "y2"])
         self._events = self._open("events.csv", ["t", "event", "detail"])
         self._hand = self._open("hand.csv", ["t", "grasp", "closure",
-                                             "thumb", "index", "middle", "ring", "pinky"])
+                                             "thumb", "index", "middle", "ring", "pinky",
+                                             "thumb_us", "index_us", "middle_us", "ring_us",
+                                             "pinky_us"])
         self._last_flush = time.monotonic()
         print(f"[SessionLog] writing to {self.dir}")
 
@@ -67,8 +73,9 @@ class SessionLog:
         for d in detections:
             self._frames.writerow([f"{t:.6f}", d.cls, f"{d.conf:.3f}", *d.box])
 
-    def hand(self, t, grasp, closure, angles):
-        self._hand.writerow([f"{t:.6f}", grasp, f"{closure:.3f}", *angles])
+    def hand(self, t, grasp, closure, angles, pulses=None):
+        self._hand.writerow([f"{t:.6f}", grasp, f"{closure:.3f}", *angles,
+                             *(pulses or [""] * len(angles))])
 
     def event(self, t, name, detail=""):
         if isinstance(detail, dict):

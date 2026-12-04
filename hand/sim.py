@@ -8,6 +8,8 @@ length L*cos(theta) upward, so a straight finger points up, a half-bent one
 looks short, and a fully bent one folds back down over the palm (a fist).
 The thumb instead swings in the image plane across the palm.
 Colour also darkens with flexion so small bends are visible.
+Under each finger: its flexion angle and, given CONFIG["hand"], the servo
+pulse (us) the real hand's PCA9685 would send for it.
 """
 import math
 
@@ -37,16 +39,16 @@ def _color(flex):
 
 
 class SimHand(HandOutput):
-    def __init__(self, poses):
-        super().__init__(poses)
+    def __init__(self, poses, hand_cfg=None):
+        super().__init__(poses, hand_cfg)
         cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
         self.set_grasp("open")
 
     def _apply(self, angles, name, closure):
-        cv2.imshow(WINDOW, self.render(angles, name, closure))
+        cv2.imshow(WINDOW, self.render(angles, name, closure, self.pulses))
 
     @staticmethod
-    def render(angles, name, closure=None):
+    def render(angles, name, closure=None, pulses=None):
         img = np.full((H, W, 3), 40, np.uint8)
         # palm
         cv2.rectangle(img, (105, 225), (275, 380), (150, 170, 210), -1)
@@ -80,8 +82,14 @@ class SimHand(HandOutput):
             title += f"  {closure:.0%} closed"
         cv2.putText(img, title, (12, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (80, 255, 80), 2)
         for i, (f, ang) in enumerate(zip(FINGERS, angles)):
-            cv2.putText(img, f"{f[:2]} {ang:>3.0f}", (8 + i * 70, H - 12),
+            cv2.putText(img, f"{f[:2]} {ang:>3.0f}", (8 + i * 70, H - 30),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1)
+            if pulses:
+                cv2.putText(img, f"{pulses[i]}us", (8 + i * 70, H - 12),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (150, 200, 255), 1)
+        if pulses:
+            cv2.putText(img, "simulated: servo pulses the real hand would get",
+                        (12, 64), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (150, 200, 255), 1)
         return img
 
     def close(self):

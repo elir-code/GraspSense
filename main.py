@@ -5,6 +5,9 @@ GraspSense main loop.
     python main.py --camera video --video clip.mp4
     python main.py --emg replay --replay logs/<session>/emg.csv
     python main.py --emg real --camera csi --hand real --model yolo26n.engine   # Jetson
+    python main.py --stream                         # + live outputs on port 8765
+    python main.py --emg real --camera csi --model yolo26n.engine --stream   # Jetson, real EMG,
+                                                    # simulated hand (no arm attached)
 
 One iteration per camera frame:
     1. grab frame (timestamped with time.monotonic())
@@ -15,7 +18,9 @@ One iteration per camera frame:
        events go to the fusion state machine
     4. fusion tick (services WAIT: retry / timeout)
     5. hand <- grip shape from fusion, closure from EMG effort -> hand.csv
-    6. draw overlay (incl. vision score per grip type), handle keys
+    6. draw overlay (incl. vision score per grip type)
+    7. with --stream: send this frame's outputs to any connected reader
+       (stream.py), then handle keys
 Hardware backends are imported only when selected, so the all-simulated mode
 runs on a Mac with nothing but numpy, opencv-python and ultralytics.
 
@@ -24,6 +29,7 @@ SPACE toggle contraction (SimEMG only).
 """
 import argparse
 import os
+import signal
 import sys
 import time
 
@@ -57,6 +63,15 @@ def parse_args():
     p.add_argument("--replay", help="CSV (t, env) for --emg replay")
     p.add_argument("--device", help="override inference device, e.g. cpu, mps, 0")
     p.add_argument("--calib-s", type=float, help="override rest-calibration length")
+    p.add_argument("--mvc-s", type=float,
+                   help="squeeze-calibration length after the rest one (default: "
+                        f"{CONFIG['onset']['mvc_s']} s with --emg real, off otherwise; 0 = off)")
+    p.add_argument("--no-aim", action="store_true",
+                   help="grip from detection confidence only, ignoring where the object is in "
+                        "the image (use when the camera isn't on the wrist)")
+    p.add_argument("--stream", nargs="?", type=int, const=CONFIG["stream"]["port"], metavar="PORT",
+                   help="serve live outputs (state, grip, closure, finger angles, EMG, detections) "
+                        "over HTTP for a simulation to read; port %(const)s if none given")
     return p.parse_args()
 
 
@@ -77,7 +92,7 @@ def make_emg(args):
 def make_hand(args):
     if args.hand == "sim":
         from hand.sim import SimHand
-        return SimHand(CONFIG["poses"])
+        return SimHand(CONFIG["poses"], CONFIG["hand"])   # shows the servo pulses too
     from hand.pca9685 import PCA9685Hand        # real hardware, imported only here
     return PCA9685Hand(CONFIG["poses"], CONFIG["hand"])
 
@@ -88,6 +103,17 @@ def main():
         CONFIG["vision"]["device"] = args.device
     if args.calib_s is not None:
         CONFIG["onset"]["calib_s"] = args.calib_s
+    if args.mvc_s is not None:
+        CONFIG["onset"]["mvc_s"] = args.mvc_s
+    elif args.emg != "real":
+        CONFIG["onset"]["mvc_s"] = 0.0      # sim / replay: no squeeze step unless asked
+    if args.no_aim:
+        CONFIG["fusion"]["aim_weighting"] = False
+
+    # `kill` (SIGTERM) gets the same clean exit as Ctrl+C: hand opened, servos off.
+    def _stop(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _stop)
 
     log = SessionLog(CONFIG["log_dir"], CONFIG, sys.argv)
 
@@ -96,6 +122,13 @@ def main():
     print(f"[main] loading {args.model}")
     detector = Detector(args.model, CONFIG["vision"], CONFIG["grasp_map"])
     camera = FrameSource(args.camera, CONFIG["vision"], index=args.cam_index, path=args.video)
+    out_stream = None
+    if args.stream is not None:            # before the hand, so a port error can't leave servos on
+        from stream import OutputStream, frame_message
+        try:
+            out_stream = OutputStream(CONFIG["stream"], port=args.stream)
+        except OSError as e:
+            sys.exit(f"--stream: can't serve on port {args.stream}: {e}")
     hand = make_hand(args)
     emg = make_emg(args)
     onset = OnsetDetector(CONFIG["onset"])
@@ -103,22 +136,30 @@ def main():
     overlay = Overlay(CONFIG["grasp_map"], CONFIG["fusion"])
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
 
+    # Every event goes to events.csv and, with --stream, out with the next frame.
+    events = []
+
+    def event(t, name, detail=""):
+        log.event(t, name, detail)
+        events.append((t, name, detail))
+
     help_text = "q quit | c recalibrate" + (" | SPACE contract" if args.emg == "sim" else "")
-    log.event(time.monotonic(), "start",
-              {"emg": args.emg, "camera": args.camera, "hand": args.hand, "model": args.model})
-    emg.start()
+    event(time.monotonic(), "start",
+          {"emg": args.emg, "camera": args.camera, "hand": args.hand, "model": args.model})
 
     fps, last_t = 0.0, time.monotonic()
     frame_size_logged = False
+    emg_value = None                  # newest raw EMG sample, for the stream
     try:
+        emg.start()                   # inside try: if the ADC fails, the hand still opens and stops
         while True:
             # 1. frame
             t_frame, frame = camera.read()
             if frame is None:
-                log.event(time.monotonic(), "camera_end")
+                event(time.monotonic(), "camera_end")
                 break
             if not frame_size_logged:     # needed to redo aim weights from frames.csv later
-                log.event(t_frame, "camera", {"w": frame.shape[1], "h": frame.shape[0]})
+                event(t_frame, "camera", {"w": frame.shape[1], "h": frame.shape[0]})
                 frame_size_logged = True
 
             # 2. detections (frame height -> aim weighting in fusion)
@@ -131,12 +172,14 @@ def main():
             # 3. EMG: every sample since the last frame, in order
             samples = emg.drain()
             log.emg(samples)
+            if samples:
+                emg_value = samples[-1][1]
             for t, v in samples:
                 ev = onset.update(t, v)
                 if ev is None:
                     continue
                 kind, info = ev
-                log.event(t, kind, info)
+                event(t, kind, info)
                 if kind == "onset":
                     fsm_events = fsm.on_onset(t)
                 elif kind == "release":
@@ -144,17 +187,17 @@ def main():
                 else:
                     fsm_events = []
                 for e in fsm_events:
-                    log.event(*e)
+                    event(*e)
 
             # 4. fusion housekeeping (WAIT retry / timeout)
             for e in fsm.tick(time.monotonic()):
-                log.event(*e)
+                event(*e)
 
             # 5. hand: the camera chose the grip shape (fsm.grasp), EMG effort
             #    sets how far it closes while held; open otherwise
             closure = closure_from_emg(onset, CONFIG["hand"]) if fsm.state == HOLD else 0.0
             if hand.set(fsm.grasp, closure):
-                log.hand(time.monotonic(), hand.grasp, hand.closure, hand.angles)
+                log.hand(time.monotonic(), hand.grasp, hand.closure, hand.angles, hand.pulses)
 
             # 6. display + keys
             scores, top, _ = fsm.scores(t_frame)     # live vision score per grip type
@@ -165,29 +208,39 @@ def main():
                                             fps, infer_ms, help_text))
             log.flush(every_s=1.0)
 
+            # 7. live outputs (--stream); events stay queued until a frame carries them
+            if out_stream:
+                out_stream.send(frame_message(t_frame, fsm, onset, hand, scores, dets,
+                                              frame.shape, emg_value, events))
+            events.clear()
+
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
             if key == ord("c"):
                 now = time.monotonic()
                 for e in fsm.on_release(now):
-                    log.event(*e)
+                    event(*e)
                 onset.recalibrate()
-                log.event(now, "recalibrate")
+                event(now, "recalibrate")
             else:
                 emg.handle_key(key)
     except KeyboardInterrupt:
         pass
     finally:
-        log.event(time.monotonic(), "stop")
-        emg.stop()
-        camera.release()
+        # Hand first: whatever fails after this, the hand opens and (real
+        # hand) every servo output is switched off.
         try:
-            hand.set_grasp("open")      # leave the hand open on exit
+            hand.set_grasp("open")
         finally:
             hand.close()
-            log.close()
-            cv2.destroyAllWindows()
+        log.event(time.monotonic(), "stop")
+        if out_stream:
+            out_stream.close()
+        emg.stop()
+        camera.release()
+        log.close()
+        cv2.destroyAllWindows()
         print(f"[main] session saved in {log.dir}")
 
 

@@ -17,6 +17,10 @@ camera timestamps in the main process. (macOS starts the clock near 0 for
 each process, but this backend only runs on the Jetson.)
 
 spidev is imported inside the worker, so this file can be imported on a Mac.
+
+Wiring check on the Jetson, before running the whole pipeline:
+    sudo ~/yolo-env/bin/python -m emg.mcp3008
+prints the raw reading 10 times a second with a bar; relax, then squeeze.
 """
 import multiprocessing as mp
 import queue
@@ -93,9 +97,36 @@ class MCP3008EMG(EMGSource):
 
     def stop(self):
         self._mstop.set()
-        self._proc.join(timeout=1.0)
-        if self._proc.is_alive():
-            self._proc.terminate()
+        if self._proc.is_alive():            # False if it never started (start() failed)
+            self._proc.join(timeout=1.0)
+            if self._proc.is_alive():
+                self._proc.terminate()
 
     def samples(self):  # not used: the worker process produces the samples
         raise NotImplementedError
+
+
+if __name__ == "__main__":
+    # Wiring check: print CH0 10x per second until Ctrl+C.
+    #   about 0-100 relaxed and rising when you squeeze -> wiring is fine
+    #   stuck at 0       -> no signal: check ENV -> CH0, MyoWare power, electrodes
+    #   stuck at 1023    -> MyoWare gain screw too high (or ENV on 5 V)
+    #   random 0..1023   -> MCP3008 wiring (CLK/DIN/DOUT/CS) or a floating input
+    import spidev
+    from config import CONFIG
+
+    c = CONFIG["emg"]
+    spi = spidev.SpiDev()
+    spi.open(c["spi_bus"], c["spi_device"])
+    spi.max_speed_hz = c["spi_speed_hz"]
+    spi.mode = c["spi_mode"]
+    print(f"/dev/spidev{c['spi_bus']}.{c['spi_device']} CH{c['adc_channel']} (0-1023, Ctrl+C to stop)")
+    try:
+        while True:
+            v = read_mcp3008(spi, c["adc_channel"])
+            print(f"{v:5d}  {v * 3.3 / 1023:4.2f} V  " + "#" * (v // 16), flush=True)
+            time.sleep(0.1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        spi.close()

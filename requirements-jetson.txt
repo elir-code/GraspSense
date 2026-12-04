@@ -1,12 +1,12 @@
 # Jetson Orin Nano, JetPack 7.2, Python 3.12 venv created with --system-site-packages.
 #
 #   pip install -c constraints-jetson.txt -r requirements-jetson.txt
-#   pip install --no-deps ultralytics ultralytics-thop
+#   pip install --no-deps -c constraints-jetson.txt ultralytics ultralytics-thop
 #
 # Comes from the SYSTEM (JetPack), visible through --system-site-packages:
 #   cv2 (built with GStreamer + CUDA), numpy 1.26.4, tensorrt
 # Installed SEPARATELY, before this file (see README):
-#   torch + torchvision  - NVIDIA's Jetson CUDA wheels, not PyPI's
+#   torch + torchvision  - CUDA 13 wheels from https://download.pytorch.org/whl/cu130
 #   ultralytics          - with --no-deps, because its dependency list
 #                          includes opencv-python
 #   ultralytics-thop     - with --no-deps, because it depends on torch and

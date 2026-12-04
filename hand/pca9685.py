@@ -12,8 +12,10 @@ a brand-new JetPack. smbus2 is imported inside __init__ (lazily), so the
 simulator never needs it.
 
 Angle mapping: flexion 0..90 deg is mapped linearly onto the per-finger
-pulse widths open_us..closed_us from CONFIG["hand"], which is where each
-servo's direction and range get calibrated.
+pulse widths open_us..closed_us from CONFIG["hand"] (servo_pulses_us in
+base.py, clamped to that range), which is where each servo's direction and
+range get calibrated. SimHand uses the same function, so the simulated
+hand shows the exact pulses this class would send.
 """
 import time
 
@@ -21,6 +23,7 @@ from .base import HandOutput
 
 # PCA9685 registers
 MODE1, MODE2, PRESCALE, LED0_ON_L = 0x00, 0x01, 0xFE, 0x06
+ALL_LED_OFF_H, FULL_OFF = 0xFD, 0x10
 SLEEP, AUTO_INC, RESTART = 0x10, 0x20, 0x80
 OSC_HZ = 25_000_000
 
@@ -35,7 +38,7 @@ class PCA9685Hand(HandOutput):
         self._set_pwm_freq(cfg["pwm_hz"])
         print(f"[PCA9685Hand] bus {cfg['i2c_bus']} addr 0x{self.addr:02x} "
               f"channels {cfg['channels']} @ {cfg['pwm_hz']} Hz")
-        super().__init__(poses)
+        super().__init__(poses, cfg)
         self.set_grasp("open")
 
     def _set_pwm_freq(self, hz):
@@ -56,10 +59,15 @@ class PCA9685Hand(HandOutput):
                                       [0, 0, off & 0xFF, off >> 8])
 
     def _apply(self, angles, name, closure):
-        c = self.cfg
-        for ch, flex, us0, us90 in zip(c["channels"], angles, c["open_us"], c["closed_us"]):
-            k = min(max(flex / 90.0, 0.0), 1.0)
-            self._set_pulse_us(ch, us0 + k * (us90 - us0))
+        for ch, us in zip(self.cfg["channels"], self.pulses):   # set() just computed them
+            self._set_pulse_us(ch, us)
 
     def close(self):
-        self.bus.close()
+        # main.py has just sent "open": give the servos a moment to get there,
+        # then switch every output fully off so no servo is left holding (or
+        # stalling and heating) after the program ends or crashes.
+        try:
+            time.sleep(0.5)
+            self.bus.write_byte_data(self.addr, ALL_LED_OFF_H, FULL_OFF)
+        finally:
+            self.bus.close()

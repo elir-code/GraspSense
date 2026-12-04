@@ -11,6 +11,21 @@ Pipeline, one sample at a time via update(t, value):
    conservative, conventional choice; `min_sd` stops a near-silent
    calibration from putting the thresholds right on top of the mean.
 
+1b. Squeeze calibration (only if `mvc_s` > 0; main.py turns it on for
+   --emg real): for the next `mvc_s` seconds the user squeezes as hard as
+   they can. The highest moving average seen is the MVC (maximum voluntary
+   contraction), and range = MVC - mean is "how big this person's signal
+   gets with this gain setting". It raises the thresholds to at least
+       on_thr  >= mean + mvc_on_frac  * range
+       off_thr >= mean + mvc_off_frac * range
+   so a quiet MyoWare (tiny SD) can't put them a few counts above rest,
+   where any muscle tone starts a grasp or slow relaxing never releases it.
+   It also sets how hard you squeeze for a fully closed hand (hand/base.py).
+   A squeeze that doesn't rise `mvc_min_above_rest` above rest is ignored
+   (mvc stays None, the SD thresholds and config numbers are used).
+   After the squeeze, onsets are armed only once the signal has dropped
+   below the release threshold, so the end of the squeeze isn't a grasp.
+
 2. A moving average over the last `ma_window_s` (50 ms ~ 25 samples).
 
 3. Onset: MA stays above on_thr continuously for `on_hold_s` (50 ms).
@@ -38,8 +53,15 @@ class OnsetDetector:
 
     # ------------------------------------------------------------------
     def recalibrate(self):
-        """Throw away thresholds and record a fresh rest baseline."""
+        """Throw away thresholds and record a fresh rest baseline (and squeeze)."""
         self.calibrated = False
+        self.phase = "rest"              # "rest" -> "squeeze" (if mvc_s > 0) -> "done"
+        self.mvc = None                  # squeeze level used for scaling, or None
+        self.mvc_status = "off"          # off / ok / saturated / weak (for the UI)
+        self._mvc_t0 = None
+        self._mvc_max = 0.0
+        self.squeeze_progress = 0.0      # 0..1, for the UI
+        self.wait_relax = False
         self._calib_vals = []
         self._calib_t0 = None
         self.mean = self.sd = None
@@ -62,15 +84,17 @@ class OnsetDetector:
     def update(self, t, v):
         """
         Feed one sample. Returns None, or one of:
-          ("calibrated", {"mean":..., "sd":..., "on_thr":..., "off_thr":...})
+          ("squeeze", {"mean":..., "sd":...})       rest done, squeeze phase starts
+          ("calibrated", {"mean":..., "sd":..., "on_thr":..., "off_thr":...,
+                          and with a squeeze: "mvc":..., "mvc_status":...})
           ("onset", {"ma":...})
           ("release", {"ma":...})
         """
         self._update_ma(t, v)
         c = self.cfg
 
-        # --- 1. calibration ------------------------------------------
-        if not self.calibrated:
+        # --- 1. rest calibration ------------------------------------
+        if self.phase == "rest":
             if self._calib_t0 is None:
                 self._calib_t0 = t
             self._calib_vals.append(v)
@@ -81,14 +105,27 @@ class OnsetDetector:
             vals = np.asarray(self._calib_vals, dtype=float)
             self.mean = float(vals.mean())
             self.sd = max(float(vals.std()), c["min_sd"])
-            self.on_thr = self.mean + c["k_on"] * self.sd
-            self.off_thr = self.mean + c["k_off"] * self.sd
-            self.calibrated = True
             self._calib_vals = []
-            return ("calibrated", {"mean": round(self.mean, 2), "sd": round(self.sd, 2),
-                                   "on_thr": round(self.on_thr, 2), "off_thr": round(self.off_thr, 2)})
+            if c.get("mvc_s", 0) > 0:
+                self.phase = "squeeze"
+                self._mvc_t0, self._mvc_max = t, self.ma
+                return ("squeeze", {"mean": round(self.mean, 2), "sd": round(self.sd, 2)})
+            return self._finish(t)
+
+        # --- 1b. squeeze calibration ---------------------------------
+        if self.phase == "squeeze":
+            self._mvc_max = max(self._mvc_max, self.ma)
+            elapsed = t - self._mvc_t0
+            self.squeeze_progress = min(1.0, elapsed / c["mvc_s"])
+            if elapsed < c["mvc_s"]:
+                return None
+            return self._finish(t)
 
         # --- 3/4. onset (with refractory) -----------------------------
+        if self.wait_relax:                 # just after the squeeze: wait for the arm to relax
+            if self.ma < self.off_thr:
+                self.wait_relax = False
+            return None
         if not self.active:
             if t < self._refractory_until or self.ma <= self.on_thr:
                 self._above_since = None
@@ -114,3 +151,28 @@ class OnsetDetector:
             self._refractory_until = t + c["refractory_s"]
             return ("release", {"ma": round(self.ma, 1)})
         return None
+
+    def _finish(self, t):
+        """Set the thresholds from rest (and squeeze, if one was recorded)."""
+        c = self.cfg
+        on, off = c["k_on"] * self.sd, c["k_off"] * self.sd
+        info = {}
+        if self.phase == "squeeze":
+            rng = self._mvc_max - self.mean
+            if rng >= c["mvc_min_above_rest"]:
+                self.mvc = self._mvc_max
+                on = max(on, c["mvc_on_frac"] * rng)
+                off = max(off, c["mvc_off_frac"] * rng)
+                # pinned near full scale: the MyoWare gain screw is too high
+                self.mvc_status = "saturated" if self._mvc_max >= 1015 else "ok"
+            else:
+                self.mvc_status = "weak"
+            self.wait_relax = True
+            info = {"mvc": round(self._mvc_max, 1), "mvc_status": self.mvc_status}
+        self.on_thr = self.mean + on
+        self.off_thr = self.mean + off
+        self.phase = "done"
+        self.calibrated = True
+        return ("calibrated", {"mean": round(self.mean, 2), "sd": round(self.sd, 2),
+                               "on_thr": round(self.on_thr, 2), "off_thr": round(self.off_thr, 2),
+                               **info})
