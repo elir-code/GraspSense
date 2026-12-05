@@ -11,6 +11,7 @@ import copy
 import csv
 import os
 import tempfile
+import time
 
 import numpy as np
 
@@ -368,6 +369,42 @@ def test_stream():
     print("stream ok")
 
 
+def test_analyze():
+    """analyze_session.py reads exactly what SessionLog and GraspFSM write."""
+    from analyze_session import analyze
+    fsm = GraspFSM(CONFIG["fusion"], CONFIG["grasp_map"])
+    with tempfile.TemporaryDirectory() as d:
+        log = SessionLog(d, CONFIG, ["test"])
+        t0 = time.monotonic()
+        log.emg([(t0 + i / RATE, 100) for i in range(RATE)])
+        log.event(t0 + 0.5, "calibrated", {"mean": 100.0, "sd": 3.0, "on_thr": 109.0, "off_thr": 104.5})
+        for k in range(30):                       # a bottle in view from 1 s to 2 s
+            t = t0 + 1 + k / 30
+            dets = [Detection("bottle", 0.9, (500, 200, 700, 600))]
+            log.frame(t, dets)
+            fsm.add_detections(t, dets, 720)
+        log.event(t0 + 1.9, "onset", {"ma": 300})          # 1: bottle in view -> power
+        for e in fsm.on_onset(t0 + 1.9):
+            log.event(*e)
+        log.hand(t0 + 1.95, "power", 0.8, [48, 68, 68, 68, 68])
+        log.event(t0 + 3.0, "release", {"ma": 100})
+        for e in fsm.on_release(t0 + 3.0):
+            log.event(*e)
+        log.event(t0 + 4.5, "onset", {"ma": 300})          # 2: nothing in view -> timeout
+        for e in fsm.on_onset(t0 + 4.5) + fsm.tick(t0 + 6.0):
+            log.event(*e)
+        log.close()
+        _, text, files = analyze(d)
+        assert files[:2] == ["summary.txt", "grasps.csv"], files
+        rows = list(csv.DictReader(open(os.path.join(log.dir, "grasps.csv"))))
+        assert [r["result"] for r in rows] == ["grasp", "no object seen"], rows
+        r = rows[0]
+        assert (r["grip"], r["object"], r["latency_ms"], r["max_closure"]) == ("power", "bottle", "0", "0.8"), r
+        assert abs(float(r["hold_s"]) - 1.1) < 0.01, r
+        assert "100.0 ± 3.0" in text and "1 grasp, 1 no object seen" in text, text
+    print("analyze ok")
+
+
 if __name__ == "__main__":
     test_onset()
     test_squeeze()
@@ -376,4 +413,5 @@ if __name__ == "__main__":
     test_closure()
     test_log_and_simhand()
     test_stream()
+    test_analyze()
     print("ALL OK")

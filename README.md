@@ -48,6 +48,7 @@ EMG 500 Hz ─► onset detector ─► onset / release ─► fusion state mach
 | `ui.py` | live overlay: boxes, grip table, EMG bar + trace with thresholds, state, grasp |
 | `session_log.py` | per-session folder with `emg.csv`, `frames.csv`, `events.csv`, `hand.csv`, `session.json` |
 | `stream.py` | `OutputStream`: with `--stream`, live outputs as JSON over HTTP for a simulation to read |
+| `analyze_session.py` | turns a session folder into `summary.txt`, `grasps.csv` (one row per onset) and `session.png` |
 | `tests/test_offline.py` | logic checks with synthetic timestamps (no camera, no GUI) |
 
 ## Run on a Mac (everything simulated)
@@ -281,6 +282,41 @@ Each run writes `logs/YYYYmmdd-HHMMSS/`:
 All `t` are `time.monotonic()` seconds, so the three CSVs line up directly.
 The useful number for "before contact" is in `events.csv`: the `predict` row
 comes at the same `t` as its `onset` (or later, after a WAIT).
+
+### Reading a session
+
+```bash
+python analyze_session.py                        # newest session in logs/
+python analyze_session.py logs/20261204-153012   # a given one
+```
+
+This writes three files into the session folder and prints the summary:
+
+- `summary.txt`: EMG sample rate and largest gap, calibration (rest, squeeze,
+  thresholds), camera FPS, detections per class, and one line per onset.
+- `grasps.csv`: one row per EMG onset, with the result (`grasp`, `no object
+  seen`, `released before an object was seen`), grip, object, vision score,
+  onset → grip latency, hold time and how far the hand closed. The `intended`
+  column is left empty: write in what you actually reached for, then count
+  the matches to get the prediction accuracy.
+- `session.png`: EMG with its thresholds, onsets and releases; detection
+  confidence per class; hand closure. Each held grip is shaded in its own
+  colour in all three panels.
+
+Times are in seconds since the session started. The figure needs matplotlib,
+which ultralytics already installs. The figure is only saved, never shown, so
+it also works over SSH.
+
+**Copying logs from the Jetson to the Mac.** `logs/` isn't in git. Put both
+machines on the same Wi-Fi (for example the phone hotspot), run `hostname -I`
+on the Jetson to get its address, then on the Mac:
+
+```bash
+scp -r 'USER@JETSON_IP:graspsense/logs/*' ~/Desktop/GraspSense/graspsense-jetson/logs/
+```
+
+Keep the quotes: without them zsh tries to expand the `*` on the Mac. You can
+also copy `~/graspsense/logs` to a USB stick from the Jetson's file manager.
 
 ## Live outputs for a simulation (`--stream`)
 
